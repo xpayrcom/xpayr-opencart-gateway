@@ -69,7 +69,7 @@ class ControllerExtensionPaymentXpayr extends Controller
 
         $json = $response['json'];
         $payment_url = isset($json['payment_url']) ? (string) $json['payment_url'] : '';
-        $session_id = isset($json['session_id']) ? (string) $json['session_id'] : '';
+        $session_id = isset($json['id']) ? (string) $json['id'] : (isset($json['session_id']) ? (string) $json['session_id'] : '');
         $invoice_id = isset($json['invoice_id']) ? (string) $json['invoice_id'] : '';
 
         if (!$payment_url) {
@@ -114,33 +114,29 @@ class ControllerExtensionPaymentXpayr extends Controller
 			$this->jsonResponse(503, array('ok' => false, 'error' => 'webhook_secret_not_configured'));
 			return;
 		}
-		{
-            $header_sig = isset($this->request->server['HTTP_X_XPAYR_SIGNATURE']) ? (string) $this->request->server['HTTP_X_XPAYR_SIGNATURE'] : '';
-            if (!$header_sig) {
-                $this->jsonResponse(401, array('ok' => false, 'error' => 'missing_signature'));
-                return;
-            }
+        require_once DIR_SYSTEM . 'library/xpayr/XpayrWebhookGuard.php';
 
-            $expected = hash_hmac('sha256', (string) $raw, $secret);
-            if (!hash_equals($expected, $header_sig)) {
-                $this->log->write('[XPAYR] Invalid webhook signature');
-                $this->jsonResponse(401, array('ok' => false, 'error' => 'invalid_signature'));
-                return;
-            }
+        $header_sig = isset($this->request->server['HTTP_X_XPAYR_SIGNATURE']) ? (string) $this->request->server['HTTP_X_XPAYR_SIGNATURE'] : '';
+        if (!XpayrWebhookGuard::verifySignature($raw, $header_sig, $secret)) {
+            $this->log->write('[XPAYR] Invalid webhook signature');
+            $this->jsonResponse(401, array('ok' => false, 'error' => 'invalid_signature'));
+            return;
         }
 
-        $event = isset($data['event']) ? strtolower((string) $data['event']) : '';
-        $metadata = isset($data['metadata']) && is_array($data['metadata']) ? $data['metadata'] : array();
-
-        $order_id = 0;
-        if (isset($metadata['opencart_order_id'])) {
-            $order_id = (int) $metadata['opencart_order_id'];
-        } elseif (isset($data['order_id'])) {
-            $order_id = (int) $data['order_id'];
+        $event = XpayrWebhookGuard::parseEvent($raw);
+        if ($event === null) {
+            $this->jsonResponse(400, array('ok' => false, 'error' => 'invalid_json'));
+            return;
         }
 
-        if ($order_id <= 0) {
+        $type = $event['type'];
+        $order_id = isset($event['metadata']['opencart_order_id']) ? (int) $event['metadata']['opencart_order_id'] : 0;
+        if ($order_id <= 0 || $event['session_id'] === '') {
             $this->jsonResponse(400, array('ok' => false, 'error' => 'missing_order_id'));
+            return;
+        }
+        if (!in_array($type, array('payment.completed', 'payment.failed', 'payment.expired'), true)) {
+            $this->jsonResponse(200, array('ok' => true, 'ignored' => true));
             return;
         }
 
@@ -151,10 +147,51 @@ class ControllerExtensionPaymentXpayr extends Controller
             return;
         }
 
-        $status_id = $this->mapEventToStatus($event);
-        $comment = 'XPayr webhook: ' . ($event ? $event : 'unknown');
-        if (isset($data['tx_hash'])) {
-            $comment .= ' | tx=' . (string) $data['tx_hash'];
+        // A valid signature is not enough: ask the XPayr API about this session and make sure
+        // it belongs to this order, is live, and covers the order total.
+        $api_secret = trim((string) $this->config->get('payment_xpayr_secret_key'));
+        $api = XpayrWebhookGuard::fetchSession((string) $this->config->get('payment_xpayr_api_base_url'), $api_secret, $event['session_id']);
+        if (empty($api['ok'])) {
+            $this->log->write('[XPAYR] Webhook not applied: XPayr API could not confirm session ' . $event['session_id']);
+            $this->jsonResponse(503, array('ok' => false, 'error' => 'api_unavailable'));
+            return;
+        }
+
+        $verdict = XpayrWebhookGuard::evaluate($event, $api, array(
+            'order_ref' => (string) $order_id,
+            'ref_keys' => array('opencart_order_id'),
+            'order_total' => (float) $order_info['total'],
+            'currency' => (string) $this->config->get('payment_xpayr_currency'),
+            'secret_key' => $api_secret,
+            'stored_session' => '',
+            'require_paid' => ($type === 'payment.completed'),
+        ));
+        if (empty($verdict['ok'])) {
+            $this->log->write('[XPAYR] Webhook rejected for order ' . $order_id . ': ' . $verdict['reason']);
+            $this->jsonResponse(409, array('ok' => false, 'error' => 'rejected', 'reason' => $verdict['reason']));
+            return;
+        }
+
+        $pending_status = (int) $this->config->get('payment_xpayr_pending_status_id');
+        if ($pending_status <= 0) {
+            $pending_status = (int) $this->config->get('config_order_status_id');
+        }
+        $current_status = (int) $order_info['order_status_id'];
+        $status_id = $this->mapEventToStatus($type);
+
+        if ($status_id > 0 && $current_status === $status_id) {
+            $this->jsonResponse(200, array('ok' => true, 'already' => true));
+            return;
+        }
+        if ($current_status !== 0 && $current_status !== $pending_status) {
+            // Paid, cancelled, shipped or refunded orders are never changed by a webhook.
+            $this->jsonResponse(200, array('ok' => true, 'ignored' => 'order_not_awaiting_payment'));
+            return;
+        }
+
+        $comment = 'XPayr webhook: ' . $type . ' | session=' . $event['session_id'];
+        if ($event['tx_hash'] !== '') {
+            $comment .= ' | tx=' . preg_replace('/[^A-Za-z0-9]/', '', $event['tx_hash']);
         }
 
         if ($status_id > 0) {
